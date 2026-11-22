@@ -189,6 +189,10 @@ class BuildRunner:
         # cursor that may be far ahead of the new buffer; the epoch lets the
         # stream start it over instead of waiting forever at that cursor.
         self.session_id = uuid.uuid4().hex
+        # Number of SSE streams currently attached.  The browser shares one
+        # stream between all same-origin tabs; this counter makes that claim
+        # observable (and testable) from /api/status.
+        self.active_streams = 0
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
 
@@ -365,5 +369,6 @@ class BuildRunner:
             "capacity": self.capacity,
             "first_seq": self.buffer.first_seq,
             "last_seq": self.buffer.last_seq,
+            "active_streams": self.active_streams,
             "server_time": time.time(),
         }

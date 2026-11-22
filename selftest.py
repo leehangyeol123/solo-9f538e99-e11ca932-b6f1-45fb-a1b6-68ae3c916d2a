@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Headless self-test of the deliverable.
 
-Starts the real app, drives a sample build, and exercises the two behaviours
-that are hard to get right:
+Starts the real app, drives a sample build, and exercises the behaviours that
+are hard to get right:
 
   1. 掉线续看: a viewer disconnects mid-build, the build keeps producing with
      nobody watching, then the viewer reconnects from its last line and must
      see every remaining line exactly once, in order.
   2. 缓冲溢出: a viewer falls more than one buffer behind, and must be told the
      exact missing line range, then continue from the oldest retained line.
+  3. 慢连接: a stalled reader must not delay collection or block other viewers.
+  4. 连接计数: /api/status reports the live SSE count, which falls when a viewer
+     leaves — the server half of "several tabs share one connection".
 
-Exit code 0 means both scenarios behaved as specified.
+Exit code 0 means every scenario behaved as specified.
 """
 
 from __future__ import annotations
@@ -195,11 +198,60 @@ async def scenario_slow_viewer() -> None:
         await stop()
 
 
+async def scenario_connection_lifecycle() -> None:
+    """Server-side half of the shared-tab contract: one stream per browser,
+    released when the last watching tab disconnects."""
+    print("\n[4] 连接计数与释放 (the server counts and releases SSE connections)")
+    runner, base, stop = await start_server(200, {"SYNTH_LINES": "120", "SYNTH_DELAY": "0.02"})
+    try:
+        async with httpx.AsyncClient() as http:
+            status = (await http.get(f"{base}/api/status")).json()
+            check(status["active_streams"] == 0, "no stream before any viewer attaches")
+
+        # One browser tab = one SSE connection, even while a build emits.
+        async with SSEClient(f"{base}/api/logs/stream?after=0") as stream:
+            await stream.next_event()  # hello
+            async with httpx.AsyncClient() as http:
+                await http.post(f"{base}/api/build/start")
+                await asyncio.sleep(0.3)
+                live = (await http.get(f"{base}/api/status")).json()
+            check(live["active_streams"] == 1, "the watching tab is the only SSE connection")
+
+            # A second browser tab would reuse that connection in the page; if
+            # it did open its own the counter would show two.  The page's own
+            # logic is exercised by tests/js/test_shared.js and the browser e2e.
+            async with SSEClient(f"{base}/api/logs/stream?after=0") as second:
+                await second.next_event()
+                async with httpx.AsyncClient() as http:
+                    two = (await http.get(f"{base}/api/status")).json()
+                check(two["active_streams"] == 2, "a second physical stream is counted separately")
+            deadline = asyncio.get_running_loop().time() + 5
+            while True:
+                async with httpx.AsyncClient() as http:
+                    after = (await http.get(f"{base}/api/status")).json()
+                if after["active_streams"] == 1 or asyncio.get_running_loop().time() > deadline:
+                    break
+                await asyncio.sleep(0.05)
+            check(after["active_streams"] == 1, "closing one viewer frees exactly one slot")
+
+        deadline = asyncio.get_running_loop().time() + 5
+        while True:
+            async with httpx.AsyncClient() as http:
+                after = (await http.get(f"{base}/api/status")).json()
+            if after["active_streams"] == 0 or asyncio.get_running_loop().time() > deadline:
+                break
+            await asyncio.sleep(0.05)
+        check(after["active_streams"] == 0, "closing the last viewer releases the log connection")
+    finally:
+        await stop()
+
+
 async def main() -> int:
     print("self-test: build log viewer")
     await scenario_resume()
     await scenario_overflow()
     await scenario_slow_viewer()
+    await scenario_connection_lifecycle()
     print()
     if failures:
         print(f"RESULT: {len(failures)} check(s) failed")

@@ -412,3 +412,35 @@ async def test_index_and_health(make_server):
         js = await client.get(f"{base}/static/app.js")
         assert js.status_code == 200
         assert (await client.get(f"{base}/healthz")).json() == {"ok": True}
+
+
+async def test_active_streams_counts_open_sse_connections(make_server):
+    """The server exposes how many SSE connections are open (one per browser)."""
+    srv = await make_server(capacity=20, env={"SYNTH_LINES": 200, "SYNTH_DELAY": 0.02})
+    base = srv["base"]
+
+    async def active() -> int:
+        async with httpx.AsyncClient() as client:
+            return (await client.get(f"{base}/api/status")).json()["active_streams"]
+
+    assert await active() == 0
+
+    async with SSEClient(f"{base}/api/logs/stream?after=0") as a:
+        await a.next_event()  # hello
+        await wait_for(lambda: True)  # let the counter settle
+        assert await active() == 1
+
+        async with SSEClient(f"{base}/api/logs/stream?after=0") as b:
+            await b.next_event()
+            assert await active() == 2
+
+        # Closing one stream (the "first tab closed" case) frees one slot.
+        deadline = asyncio.get_running_loop().time() + 5
+        while await active() != 1 and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.05)
+        assert await active() == 1
+
+    deadline = asyncio.get_running_loop().time() + 5
+    while await active() != 0 and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.05)
+    assert await active() == 0

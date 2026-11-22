@@ -76,6 +76,10 @@ def create_app(runner: Optional[BuildRunner] = None) -> FastAPI:
     def line_payload(line: Line) -> dict:
         return {"seq": line.seq, "text": line.text, "stream": line.stream, "ts": line.ts}
 
+    @app.get("/api/status")
+    async def status() -> JSONResponse:
+        return JSONResponse(get_runner().status_payload())
+
     def parse_cursor(request: Request) -> Optional[int]:
         """Resume cursor: explicit ?after= wins, else the SSE Last-Event-ID.
 
@@ -182,8 +186,20 @@ def create_app(runner: Optional[BuildRunner] = None) -> FastAPI:
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         }
+
+        async def counted() -> AsyncIterator[str]:
+            # The count is raised only once the stream actually starts and is
+            # always lowered on exit; a client that vanishes before the first
+            # body chunk never increments it, so it cannot leak.
+            current.active_streams += 1
+            try:
+                async for chunk in log_events(request, after):
+                    yield chunk
+            finally:
+                current.active_streams -= 1
+
         return StreamingResponse(
-            log_events(request, after),
+            counted(),
             media_type="text/event-stream",
             headers=headers,
         )
